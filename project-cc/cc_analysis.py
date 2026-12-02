@@ -1,6 +1,8 @@
 import glob
 import os
 import re
+import csv
+import json
 
 import numpy as np
 import matplotlib.pyplot as plt
@@ -11,9 +13,16 @@ DURATION = 60.0
 TIMESTEP = 0.1
 ERROR_BAR_EVERY = 2.0
 
+E2_DIR = 'e2'
+E2_BUFFERS = ['0.1', '1', '4']
+BW = 50.0
+RTT_MIN = 20.0
+SKIP_S = 5.0
+
 timestep_regex = re.compile(r'^\d+\.\d+$')
 cwnd_regex = re.compile(r'\bcwnd:(\d+)')
 acked_regex = re.compile(r'\bbytes_acked:(\d+)')
+rtt_regex = re.compile(r'\brtt:([\d.]+)/')
 
 """
     Parse the sampler output file.
@@ -59,6 +68,59 @@ def parse_ss(path):
 
     return np.array(times), np.array(cwnds, dtype=float)
 
+"""
+    Similar to parse_ss, but returns the RTT of the connection instead of cwnd.
+"""
+def parse_ss_rtt(path):
+    times, rtts = [], []
+    # best = (bytes_acked, cwnd)
+    ts, best = None, None
+    
+    with open(path) as file:
+        for line in file:
+            # If we parse a new timestamp, 
+            # then append the current timestamp, the socket with the largest bytes_acked, and the rtt of said socket.
+            if timestep_regex.match(line.strip()):
+                if ts is not None and best is not None:
+                    times.append(ts)
+                    rtts.append(best[1])
+
+                ts, best = float(line), None
+
+            elif 'cwnd:' in line and rtt_regex.search(line):
+                rtt = float(rtt_regex.search(line).group(1))
+                match = acked_regex.search(line)
+                
+                if match:
+                    acked = int(match.group(1))
+                else:
+                    acked = 0
+                
+                if best is None or acked > best[0]:
+                    best = (acked, rtt)
+
+    # Append the final timestamp and rtt to the times and rtts lists.
+    if ts is not None and best is not None:
+        times.append(ts)
+        rtts.append(best[1])
+
+    return np.array(times), np.array(rtts, dtype=float)
+
+"""
+    Steady-state throughput (Mbps) - Average of the per-interval throughput.
+    We skip intervals that start before slow start and also return retransmissions.
+"""
+def parse_iperf(path):
+    with open(path) as file:
+        data = json.load(file)
+
+    bps = []
+
+    for interval in data['intervals']:
+        if interval['sum']['start'] >= SKIP_S:
+            bps.append(interval['sum']['bits_per_second'])
+
+    return np.mean(bps) / 1e6, data['end']['sum_sent']['retransmits']
 
 """
     Clips the trials results, so that we only get the results from t = 0 to 60 seconds.
@@ -118,5 +180,104 @@ def plot_e1():
     fig.savefig(os.path.join(E1_DIR, f'e1_b{BUFFER}_cwnd_mean_std.png'), dpi=150)
     plt.show()
 
+"""
+    For every buffer and algorithm, we compute each trial the following:
+    Throughput x, utilization U = x / C, mean and peak queueing delay (rtt - RTT_min), and retransmissions.
+    All numbers reported are mean +/- std over 5 trials and are written to a CSV.
+    Also, plots two graphs: Utilization over mean queueing delay and Peak queueing delay over buffer size against the 
+    prediction B / C = buf * RTT_min.
+"""
+def plot_e2():
+    algorithms = [('reno', 'Reno', 'tab:blue'),
+                  ('cubic', 'Cubic', 'tab:orange'),
+                  ('bbr', 'BBR', 'tab:green')
+                  ]
+    rows = []
+
+    for buffer in E2_BUFFERS:
+        for algorithm, label, _ in algorithms:
+            files = sorted(glob.glob(os.path.join(E2_DIR, '**', f'e2_b{buffer}_{algorithm}_t*.json'), recursive=True))
+
+            trials = []
+            for json_path in files:
+                ss_path = json_path.replace('.json', '_ss.txt')
+                x, retx = parse_iperf(json_path)
+
+                # Holds only samples after slow start, measured from the first sample of the single-flow
+                time, rtt = parse_ss_rtt(ss_path)
+                rtt = rtt[(time - time[0]) >= SKIP_S]
+                queue_delay = rtt - RTT_MIN
+                
+                trials.append([x, x / BW, queue_delay.mean(), queue_delay.max(), retx])
+
+            # print(f'Trial mean: {trials}')
+
+            trials = np.array(trials, dtype=float)
+            mean = trials.mean(axis=0)
+            std = trials.std(axis=0, ddof=1)
+
+            # Append trial results to list.
+            rows.append({
+                "buf": buffer, "algorithm": label, 'n': len(trials),
+                'x_mbps': mean[0], 'x_std': std[0],
+                'U': mean[1], 'U_std': std[1],
+                'queue_delay_mean_ms': mean[2], 'queue_delay_mean_std': std[2],
+                'queue_delay_peak_ms': mean[3], 'queue_delay_peak_std': std[3],
+                'queue_pred_ms': float(buffer) * RTT_MIN,
+                'retransmissions': mean[4], 'retransmissions_std': std[4],
+            })
+
+    # Writes summary table to CSV.
+    with open(os.path.join(E2_DIR, 'e2_summary.csv'), 'w', newline='') as file:
+        wr = csv.DictWriter(file, fieldnames=rows[0].keys())
+        wr.writeheader()
+        wr.writerows(rows)
+
+    
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.5))
+    markers = {'0.1': 'o', '1': 's', '4': '^'}
+    buffers = np.array([float(b) for b in E2_BUFFERS])
+
+    for algorithm, label, color in algorithms:
+        algorithm_rows = [r for r in rows if r['algorithm'] == label]
+
+        # Utilization over mean queueing delay to find the trade-off between the two variables.
+        for r in algorithm_rows:
+            ax1.errorbar(r['queue_delay_mean_ms'], r['U'], xerr=r['queue_delay_mean_std'], yerr=r['U_std'], 
+                            fmt=markers[r['buf']], color=color, ms=8, capsize=3)
+        ax1.plot([r['queue_delay_mean_ms'] for r in algorithm_rows], [r['U'] for r in algorithm_rows], 
+                    color=color, lw=1, alpha=0.5, label=label)
+
+        # Peak queueing delay over buffer size
+        ax2.errorbar(buffers, [r['queue_delay_peak_ms'] for r in algorithm_rows], yerr=[r['queue_delay_peak_std'] for r in algorithm_rows],
+                        fmt='o-', color=color, capsize=3, label=f'{label} peak')
+
+    ax1.set_xlabel('Mean queueing delay = rtt - RTT_min (ms)')
+    ax1.set_ylabel('Link utilization = U = x / C')
+    ax1.set_title('Utilization over queueing delay')
+    ax1.grid(alpha=0.3)
+
+    handles, _ = ax1.get_legend_handles_labels()
+    handles += [plt.Line2D([], [], color='gray', marker=m, ls='', ms=8, label=f'buffer = {b}') for b, m in markers.items()]
+    ax1.legend(handles=handles, loc='lower right')
+
+    grid = np.logspace(np.log10(buffers.min()), np.log10(buffers.max()), 50)
+    ax2.plot(grid, grid * RTT_MIN, 'k--', lw=1, label='Predicted Peak (B/C)')
+    ax2.set_xscale('log')
+    ax2.set_yscale('log')
+    ax2.set_xticks(buffers)
+    ax2.set_xticklabels(E2_BUFFERS)
+    ax2.set_xlabel('Buffer size B = buf x BDP')
+    ax2.set_ylabel('Peak queueing delay (ms)')
+    ax2.set_title('Peak queueing delay over buffer size')
+    ax2.grid(alpha=0.3)
+    ax2.legend()
+
+    fig.suptitle(f'Experiment 2: vary B / BDP, mean +/- std over 5 trials (C = {BW:.0f} Mbps, RTT_min = {RTT_MIN:.0f} ms)')
+    fig.tight_layout()
+    fig.savefig(os.path.join(E2_DIR, 'e2_util_vs_queue_delay.png'), dpi=150)
+    plt.show()
+
 if __name__ == '__main__':
     plot_e1()
+    plot_e2()
