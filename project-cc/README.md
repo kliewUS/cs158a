@@ -1,5 +1,12 @@
 # Local Instructions
 
+## Environment Specs
+- Kernel Version: 7.0.0-38-generic
+- Virutal Machine: Multipass Ubuntu
+- CPUS: 2 
+- Memory: 4 GB
+- Disk Space: 10 GB
+
 ## Inital Setup (If not done already. Otherwise, skip to the next main section.)
 As Mininet runs only on Linux, you will need to install Multipass if you are running on macOS or Windows.
 ```
@@ -28,8 +35,9 @@ for i in $(seq $(nproc)); do chrt -i 0 sh -c 'while :; do :; done' & done   # on
 pkill -f 'while :' 
 ```
 
-
 # Experiments
+
+Once you finish running the experiments, you can create the plots by running `python cc_analysis.py`.
 
 ## E1 - Single Flow, cwnd(t)
 
