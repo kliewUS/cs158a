@@ -19,10 +19,17 @@ BW = 50.0
 RTT_MIN = 20.0
 SKIP_S = 5.0
 
+E4_DIR = 'e4'
+E4_BUFFERS = ['0.1', '1', '4']
+
+E5_DIR = 'e5'
+E5_LOSSES = ['0.01', '0.1', '0.5', '1', '2']
+
 timestep_regex = re.compile(r'^\d+\.\d+$')
 cwnd_regex = re.compile(r'\bcwnd:(\d+)')
 acked_regex = re.compile(r'\bbytes_acked:(\d+)')
 rtt_regex = re.compile(r'\brtt:([\d.]+)/')
+mss_regex = re.compile(r'\bmss:(\d+)')
 
 """
     Parse the sampler output file.
@@ -105,6 +112,40 @@ def parse_ss_rtt(path):
         rtts.append(best[1])
 
     return np.array(times), np.array(rtts, dtype=float)
+
+"""
+    Parses timestamp, RTT (ms), and MSS (bytes) from the socket with the largest bytes_acked.
+"""
+def parse_ss_rtt_mss(path):
+    times, rtts = [], []
+    ts, best = None, None
+    mss = 1448
+
+    with open(path) as file:
+        for line in file:
+            if timestep_regex.match(line.strip()):
+                if ts is not None and best is not None:
+                    times.append(ts)
+                    rtts.append(best[1])
+                ts, best = float(line), None
+
+            elif 'cwnd:' in line and rtt_regex.search(line):
+                rtt = float(rtt_regex.search(line).group(1))
+                mss_match = mss_regex.search(line)
+                if mss_match:
+                    mss = int(mss_match.group(1))
+
+                match = acked_regex.search(line)
+                acked = int(match.group(1)) if match else 0
+
+                if best is None or acked > best[0]:
+                    best = (acked, rtt)
+
+    if ts is not None and best is not None:
+        times.append(ts)
+        rtts.append(best[1])
+
+    return np.array(times), np.array(rtts, dtype=float), mss
 
 """
     Steady-state throughput (Mbps) - Average of the per-interval throughput.
@@ -278,6 +319,176 @@ def plot_e2():
     fig.savefig(os.path.join(E2_DIR, 'e2_util_vs_queue_delay.png'), dpi=150)
     plt.show()
 
+"""
+    Experiment 4: BBR (snd0) vs CUBIC (snd1) across buffer sizes (0.1, 1, 4 x BDP).
+    Computes steady-state throughput, throughput share x_i / (x_0 + x_1), and Jain's fairness index
+    as mean +/- std over 5 trials, saves e4_summary.csv, and plots shares and Jain's index.
+"""
+def plot_e4():
+    rows = []
+
+    for buffer in E4_BUFFERS:
+        snd0_files = sorted(glob.glob(os.path.join(E4_DIR, '**', f'e4_b{buffer}_bbr_cubic_t*_snd0.json'), recursive=True))
+
+        trials = []
+        for snd0_path in snd0_files:
+            snd1_path = snd0_path.replace('_snd0.json', '_snd1.json')
+            x_bbr, retx_bbr = parse_iperf(snd0_path)
+            x_cubic, retx_cubic = parse_iperf(snd1_path)
+
+            total = x_bbr + x_cubic
+            share_bbr = x_bbr / total
+            share_cubic = x_cubic / total
+            jain = (total ** 2) / (2.0 * (x_bbr ** 2 + x_cubic ** 2))
+
+            trials.append([x_bbr, x_cubic, share_bbr, share_cubic, jain, retx_bbr, retx_cubic])
+
+        trials = np.array(trials, dtype=float)
+        mean = trials.mean(axis=0)
+        std = trials.std(axis=0, ddof=1)
+
+        rows.append({
+            'buf': buffer, 'n': len(trials),
+            'bbr_mbps': mean[0], 'bbr_std': std[0],
+            'cubic_mbps': mean[1], 'cubic_std': std[1],
+            'bbr_share': mean[2], 'bbr_share_std': std[2],
+            'cubic_share': mean[3], 'cubic_share_std': std[3],
+            'jain_index': mean[4], 'jain_std': std[4],
+            'bbr_retx': mean[5], 'cubic_retx': mean[6],
+        })
+
+    with open(os.path.join(E4_DIR, 'e4_summary.csv'), 'w', newline='') as file:
+        wr = csv.DictWriter(file, fieldnames=rows[0].keys())
+        wr.writeheader()
+        wr.writerows(rows)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.5))
+    x_pos = np.arange(len(E4_BUFFERS))
+    width = 0.35
+
+    bbr_shares = [r['bbr_share'] for r in rows]
+    bbr_share_errs = [r['bbr_share_std'] for r in rows]
+    cubic_shares = [r['cubic_share'] for r in rows]
+    cubic_share_errs = [r['cubic_share_std'] for r in rows]
+
+    ax1.bar(x_pos - width / 2, bbr_shares, width, yerr=bbr_share_errs,
+            color='tab:green', capsize=4, label='BBR (snd0)')
+    ax1.bar(x_pos + width / 2, cubic_shares, width, yerr=cubic_share_errs,
+            color='tab:orange', capsize=4, label='CUBIC (snd1)')
+    ax1.axhline(0.5, color='k', ls='--', lw=1, label='Equal share (0.5)')
+    ax1.set_xticks(x_pos)
+    ax1.set_xticklabels([f'{b} x BDP' for b in E4_BUFFERS])
+    ax1.set_ylim(0, 1.08)
+    ax1.set_xlabel('Bottleneck Buffer Size B')
+    ax1.set_ylabel('Throughput Share x_i / (x_0 + x_1)')
+    ax1.set_title('Throughput Share: BBR vs. CUBIC')
+    ax1.grid(axis='y', alpha=0.3)
+    ax1.legend()
+
+    jains = [r['jain_index'] for r in rows]
+    jain_errs = [r['jain_std'] for r in rows]
+
+    ax2.errorbar(x_pos, jains, yerr=jain_errs, fmt='o-', color='tab:purple',
+                 ms=8, lw=1.5, capsize=4, label="Jain's Fairness Index")
+    ax2.axhline(1.0, color='k', ls='--', lw=1, label='Ideal fairness (J = 1.0)')
+    ax2.set_xticks(x_pos)
+    ax2.set_xticklabels([f'{b} x BDP' for b in E4_BUFFERS])
+    ax2.set_ylim(0.45, 1.05)
+    ax2.set_xlabel('Bottleneck Buffer Size B')
+    ax2.set_ylabel("Jain's Fairness Index J")
+    ax2.set_title("Fairness Across Buffer Sizes")
+    ax2.grid(alpha=0.3)
+    ax2.legend(loc='lower right')
+
+    fig.suptitle(f'Experiment 4: BBR vs. CUBIC, mean +/- std over 5 trials (C = {BW:.0f} Mbps, RTT_min = {RTT_MIN:.0f} ms)')
+    fig.tight_layout()
+    fig.savefig(os.path.join(E4_DIR, 'e4_bbr_vs_cubic.png'), dpi=150)
+    plt.show()
+
+
+"""
+    Experiment 5: Random (non-congestion) packet loss across Reno, CUBIC, and BBR.
+    Compares measured throughput against the capped Mathis model on log-log axes.
+"""
+def plot_e5():
+    algorithms = [('reno', 'Reno', 'tab:blue'),
+                  ('cubic', 'Cubic', 'tab:orange'),
+                  ('bbr', 'BBR', 'tab:green')]
+    rows = []
+
+    for loss in E5_LOSSES:
+        p = float(loss) / 100.0
+        for algorithm, label, _ in algorithms:
+            files = sorted(glob.glob(os.path.join(E5_DIR, '**', f'e5_l{loss}_{algorithm}_t*.json'), recursive=True))
+
+            trials = []
+            for json_path in files:
+                ss_path = json_path.replace('.json', '_ss.txt')
+                x, retx = parse_iperf(json_path)
+
+                time, rtt, mss = parse_ss_rtt_mss(ss_path)
+                rtt_steady = rtt[(time - time[0]) >= SKIP_S]
+                rtt_mean = rtt_steady.mean() if len(rtt_steady) > 0 else RTT_MIN
+
+                # Mathis model: x = (MSS / RTT) * sqrt(3 / (2p)), capped at bottleneck C
+                mathis_mbps = min(BW, ((mss * 8.0) / (rtt_mean * 1000.0)) * np.sqrt(3.0 / (2.0 * p)))
+                trials.append([x, rtt_mean, mss, mathis_mbps, retx])
+
+            trials = np.array(trials, dtype=float)
+            mean = trials.mean(axis=0)
+            std = trials.std(axis=0, ddof=1)
+
+            rows.append({
+                'loss_pct': loss, 'p': p, 'algorithm': label, 'n': len(trials),
+                'x_mbps': mean[0], 'x_std': std[0],
+                'rtt_mean_ms': mean[1], 'rtt_std': std[1],
+                'mss_bytes': mean[2],
+                'mathis_mbps': mean[3], 'mathis_std': std[3],
+                'retransmissions': mean[4], 'retransmissions_std': std[4],
+            })
+
+    with open(os.path.join(E5_DIR, 'e5_summary.csv'), 'w', newline='') as file:
+        wr = csv.DictWriter(file, fieldnames=rows[0].keys())
+        wr.writeheader()
+        wr.writerows(rows)
+
+    fig, ax = plt.subplots(figsize=(9.5, 5.5))
+    p_vals = np.array([float(l) / 100.0 for l in E5_LOSSES])
+
+    for algorithm, label, color in algorithms:
+        algo_rows = [r for r in rows if r['algorithm'] == label]
+        ax.errorbar(
+            p_vals,
+            [r['x_mbps'] for r in algo_rows],
+            yerr=[r['x_std'] for r in algo_rows],
+            fmt='o-', color=color, ms=7, lw=1.5, capsize=3, label=label
+        )
+
+    # Smooth Mathis curve using Reno's measured MSS and RTT, capped at C
+    reno_rows = [r for r in rows if r['algorithm'] == 'Reno']
+    p_grid = np.logspace(np.log10(p_vals.min()), np.log10(p_vals.max()), 100)
+    reno_rtt_interp = np.interp(p_grid, p_vals, [r['rtt_mean_ms'] for r in reno_rows])
+    reno_mss = np.mean([r['mss_bytes'] for r in reno_rows])
+    mathis_curve = np.minimum(BW, ((reno_mss * 8.0) / (reno_rtt_interp * 1000.0)) * np.sqrt(3.0 / (2.0 * p_grid)))
+
+    ax.plot(p_grid, mathis_curve, 'k--', lw=1.5, label=f'Mathis model (capped at {BW:.0f} Mbps)')
+
+    ax.set_xscale('log')
+    ax.set_yscale('log')
+    ax.set_xticks(p_vals)
+    ax.set_xticklabels([f'{p:g}\n({l}%)' for p, l in zip(p_vals, E5_LOSSES)])
+    ax.set_xlabel('Packet loss probability p (loss %)')
+    ax.set_ylabel('Steady-state throughput (Mbps)')
+    ax.set_title(f'Experiment 5: Throughput vs. Random Loss, mean +/- std over 5 trials (C = {BW:.0f} Mbps, buf = 1)')
+    ax.grid(True, which='both', alpha=0.3)
+    ax.legend()
+
+    fig.tight_layout()
+    fig.savefig(os.path.join(E5_DIR, 'e5_throughput_vs_loss.png'), dpi=150)
+    plt.show()
+
 if __name__ == '__main__':
     plot_e1()
     plot_e2()
+    plot_e4()
+    plot_e5()

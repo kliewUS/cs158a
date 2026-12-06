@@ -38,7 +38,7 @@ class Dumbbell(Topo):
            loss:   random loss on the bottleneck in percent (E5)"""
         lossy = dict(loss=loss)
         s1, s2 = self.addSwitch('s1'), self.addSwitch('s2')
-        self.addLink(s1, s2, bw=bw, max_queue_size=q, param1=lossy, param2={})
+        self.addLink(s1, s2, bw=bw, max_queue_size=q, params1=lossy, params2={})
 
 
         # TODO 1: Add the bottleneck link between s1 and s2.
@@ -97,7 +97,7 @@ def main():
         rtt = (2 * delay) / 1000
 
     bdp_pkts = (((a.bw * rtt) * 10**6) / 8) / 1500 
-    q = a.buf * bdp_pkts
+    q = max(1, round(a.buf * bdp_pkts))
     print(f'*** RTT_min = {rtt * 1000:.0f} ms, BDP = {bdp_pkts:.0f} pkts, '
           f'B = {a.buf} x BDP = {q} pkts')
 
