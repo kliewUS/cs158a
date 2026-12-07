@@ -141,7 +141,7 @@ Per-flow loss rate : Reno d20 0.096% (snd0) vs 0.102% (snd1); Reno d40 0.126% vs
 
 **4. Convergence (Jain over time).** At d20 both algorithms are close to fair (J around 0.95-0.99) from the first window. At d40, CUBIC starts unfair (J around 0.63 during slow start) but converges to J around 0.95-0.98 after about 35-40 s. Reno at d40 rises to only about 0.8 by 20 s and then stays between 0.73 and 0.81 for the rest of the run. It never converges to a fair share since the RTT unfairness is a steady state property of AIMD.
 
-**5. Emulation/measurement artifact.** A few of snd1's 0.5 s iperf3 intervals read 0 Mbps mid-run. At first we believed these were stalls but we found out they were not since the `ss` samples show cwnd stayed at 29 packets or above around each one (a retransmission timeout would reset it to 1). iperf3 measures throughput at the sender, as bytes written to the socket, so a full send buffer can make an interval read zero while TCP keeps transmitting. Steady state averages are unaffected. The sum x0 + x1 was 47-48 Mbps in every trial, so the link remained fully used.
+**5. Note Measurement Artifact.** It is important to note that a few of our snd1's 0.5 s iperf3 intervals read 0 Mbps mid-run. We at first theorized that these were stalls but we eventually found out that they weren’t since the ss samples show cwnd stayed at 29 packets or above around each one. A timeout would reset it to 1. Additionally, iperf3 measures throughput at the sender so a full send buffer may make an interval read zero while TCP is transmitting. Averages were not affected and the sum x0 + x1 was 47-48 Mbps in every trial.
 
 ## E6 - Our Own Experiment: Does CUBIC Stay Fair to Reno as the BDP Grows?
 
@@ -176,12 +176,12 @@ Each trial uses the same two-flow commands as E3/E4 with `-C cubic` on snd0 and 
 | 20 ms | 83 pkts  | 26.7 +/- 2.3 | 21.2 +/- 2.4 | 0.557 +/- 0.049 | 0.980 +/- 0.026 | 50 / 233 |
 | 80 ms | 333 pkts | 28.3 +/- 0.9 | 19.9 +/- 1.0 | 0.587 +/- 0.020 | 0.970 +/- 0.013 | 49 / 599 |
 
-**The hypothesis is supported, but the effect is modest.** CUBIC's share increases steadily with BDP, from 0.53 at 42 packets to 0.56 at 83 and 0.59 at 333 packets, so a larger BDP gives CUBIC more of the link. Two parts of the hypothesis were not exactly right:
+**Results : ** Taking a look at the results, we see that the hypothesis is supported but the overall effect is modest. Specifically, CUBIC's share increases with BDP, from 0.53 at 42 packets to 0.56 at 83 and 0.59 at 333 packets, so a larger BDP gives CUBIC more of the link. However, two parts of the hypothesis were not exactly right:
 
 1. **CUBIC is already slightly ahead at the smallest BDP (0.53, not 0.50).** The TCP-friendly region makes CUBIC grow *at least* as fast as an estimated Reno flow, but CUBIC still backs off to 0.7 x W_max after a loss instead of 0.5 x. 
 2. **The unfairness grows  slowly.** Even at BDP = 333 packets, Jain's index is 0.97 (the two flows still share the link fairly). At 50 Mbps with RTT 80 ms the window is still only a few hundred packets, and the time between losses is short. CUBIC's growth only clearly beats Reno's when the time between losses is long and the windows are large.
 
-**Retransmissions.** It is important to note that Reno retransmits much more than CUBIC, and the gap increases with BDP: 302 vs 178 at 42 packets, but 599 vs 49 at 333 packets. Reno's steeper sawtooth fills the buffer to overflow more often, and with a larger BDP each Reno overflow loses a larger burst of packets. CUBIC spends most of its time on the flat plateau near W_max. Even though Reno takes more of the losses, CUBIC's larger post loss window still gives it the bigger share.
+**Retransmissions.** It is important to note that Reno retransmits a lot more than CUBIC, and the gap increases with BDP: 302 vs 178 at 42 packets, but 599 vs 49 at 333 packets. Reno fills the buffer to overflow more often, and with a larger BDP each Reno overflow loses a larger burst of packets. CUBIC spends most of its time on the flat plateau near W_max. Even though Reno takes more of the losses, CUBIC's larger post loss window still gives it the bigger share.
 
 **The 20 ms setting is the noisiest**. With a medium-sized buffer, small differences in when each flow first loses packets after slow start persist for the whole 60 s run.
 
