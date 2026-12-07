@@ -143,6 +143,76 @@ Per-flow loss rate : Reno d20 0.096% (snd0) vs 0.102% (snd1); Reno d40 0.126% vs
 
 **5. Note Measurement Artifact.** It is important to note that a few of our snd1's 0.5 s iperf3 intervals read 0 Mbps mid-run. We at first theorized that these were stalls but we eventually found out that they weren’t since the ss samples show cwnd stayed at 29 packets or above around each one. A timeout would reset it to 1. Additionally, iperf3 measures throughput at the sender so a full send buffer may make an interval read zero while TCP is transmitting. Averages were not affected and the sum x0 + x1 was 47-48 Mbps in every trial.
 
+## E4 - BBR vs CUBIC
+
+### E4 Instructions
+E4 runs one BBR flow (`snd0 -> rcv0`) against one CUBIC flow (`snd1 -> rcv1`) over the shared 50 Mbps bottleneck (`--delay 10ms`) for `buf = 0.1` (8 pkts), `buf = 1` (83 pkts), and `buf = 4` (333 pkts), 5 trials each.
+
+To run all E4 trials from `project-cc`:
+```
+./scripts/run_e4_experiments.sh
+```
+Data is saved in `e4/`. To regenerate the summary table (`e4/e4_summary.csv`) and plot, run `python3 cc_analysis.py e4`.
+
+### E4 Report
+
+![E4_Plot](/project-cc/e4/e4_bbr_vs_cubic.png)
+
+Steady-state values (intervals starting at t >= 5 s), mean +/- std over 5 trials (C = 50 Mbps, RTT_min = 20 ms):
+
+| Buffer Size | Queue (B) | BBR x0 (Mbps) | CUBIC x1 (Mbps) | BBR Share | CUBIC Share | Jain's J | Retransmits BBR / CUBIC |
+|-------------|-----------|---------------|-----------------|-----------|-------------|----------|-------------------------|
+| 0.1         | 8 pkts    | 44.4 +/- 0.2  | 1.35 +/- 0.08   | 0.971 +/- 0.002 | 0.029 +/- 0.002 | 0.530 +/- 0.002 | 9284 / 725 |
+| 1           | 83 pkts   | 42.6 +/- 0.2  | 4.02 +/- 0.29   | 0.914 +/- 0.006 | 0.086 +/- 0.006 | 0.594 +/- 0.007 | 2110 / 401 |
+| 4           | 333 pkts  | 22.4 +/- 0.5  | 25.4 +/- 0.5    | 0.469 +/- 0.010 | 0.531 +/- 0.010 | 0.996 +/- 0.002 | 171 / 157  |
+
+At `buf = 0.1` (8 packets) and `buf = 1` (83 packets), BBR takes almost all of the link, 97.1% (44.4 Mbps) and 91.4% (42.6 Mbps), leaving CUBIC with only 1.35 Mbps and 4.02 Mbps. Jain's fairness index is 0.530 and 0.594, which is close to the 0.50 floor for two flows. During its `ProbeBW` phase, BBR puts up to `2 * BDP` (~166 packets) in flight. Since 166 packets is larger than an 8 or 83 packet buffer, the queue overflows and drops packets. CUBIC is loss-based, so every drop makes it cut `cwnd` by 30% (`0.7 * W_max`), keeping its window small. BBR does not treat packet loss as congestion, so it keeps sending at the bottleneck rate even with 9,284 retransmissions at `buf = 0.1`.
+
+At `buf = 4` (333 packets), both flows share the link almost equally (J = 0.996), with CUBIC at 53.1% (25.4 Mbps) and BBR at 46.9% (22.4 Mbps). BBR caps its inflight packets around `2 * BDP` (~166 packets) using its `RTprop` estimate, leaving most of the 333-packet queue empty. CUBIC has no inflight cap, so it keeps growing `cwnd` until the entire buffer fills up. Since a FIFO queue sends packets out in proportion to how many each flow has waiting in line, filling the buffer gives CUBIC slightly more than half the link, and retransmissions drop below 175 for both flows.
+
+## E5 - Random (Non-Congestion) Loss
+
+### E5 Instructions
+E5 runs single-flow trials for Reno, CUBIC, and BBR (`--bw 50 --delay 10ms --buf 1`) with random packet loss (`--loss` in `{0.01, 0.1, 0.5, 1, 2}`%, or `p` in `{0.0001, 0.001, 0.005, 0.01, 0.02}`) on `s1 -> s2`, 5 trials per configuration.
+
+To run all E5 trials from `project-cc`:
+```
+./scripts/run_e5_experiments.sh
+```
+Data is saved in `e5/`. To regenerate the summary table (`e5/e5_summary.csv`) and plot, run `python3 cc_analysis.py e5`.
+
+### E5 Report
+
+![E5_Plot](/project-cc/e5/e5_throughput_vs_loss.png)
+
+Steady-state values (intervals starting at t >= 5 s), mean +/- std over 5 trials (C = 50 Mbps, RTT_min = 20 ms, buf = 1, MSS = 1448 B):
+
+| Loss (%) | p      | Algorithm | Throughput (Mbps) | Mean RTT (ms) | Mathis Prediction (Mbps) | Retransmits |
+|----------|--------|-----------|-------------------|---------------|--------------------------|-------------|
+| 0.01%    | 0.0001 | Reno      | 45.3 +/- 1.0      | 27.3 +/- 1.0  | 50.0 (capped)            | 319 +/- 45  |
+| 0.01%    | 0.0001 | Cubic     | 46.6 +/- 0.5      | 27.9 +/- 1.5  | 49.7 +/- 0.4 (capped)    | 147 +/- 65  |
+| 0.01%    | 0.0001 | BBR       | 46.5 +/- 0.2      | 25.9 +/- 1.5  | 50.0 (capped)            | 295 +/- 63  |
+| 0.1%     | 0.001  | Reno      | 22.7 +/- 1.7      | 20.6 +/- 0.1  | 21.8 +/- 0.1             | 271 +/- 42  |
+| 0.1%     | 0.001  | Cubic     | 20.8 +/- 1.4      | 20.4 +/- 0.1  | 22.0 +/- 0.1             | 132 +/- 21  |
+| 0.1%     | 0.001  | BBR       | 46.7 +/- 0.2      | 24.3 +/- 0.8  | 18.4 +/- 0.6             | 506 +/- 41  |
+| 0.5%     | 0.005  | Reno      | 10.0 +/- 0.3      | 20.8 +/- 0.1  | 9.63 +/- 0.03            | 264 +/- 16  |
+| 0.5%     | 0.005  | Cubic     | 8.77 +/- 0.22     | 20.9 +/- 0.0  | 9.61 +/- 0.02            | 234 +/- 8   |
+| 0.5%     | 0.005  | BBR       | 46.7 +/- 0.1      | 23.2 +/- 0.1  | 8.66 +/- 0.05            | 1443 +/- 118|
+| 1.0%     | 0.01   | Reno      | 6.70 +/- 0.12     | 21.2 +/- 0.0  | 6.69 +/- 0.01            | 355 +/- 8   |
+| 1.0%     | 0.01   | Cubic     | 5.87 +/- 0.31     | 21.3 +/- 0.1  | 6.65 +/- 0.02            | 311 +/- 8   |
+| 1.0%     | 0.01   | BBR       | 46.4 +/- 0.3      | 22.8 +/- 0.4  | 6.23 +/- 0.10            | 2677 +/- 160|
+| 2.0%     | 0.02   | Reno      | 4.58 +/- 0.17     | 21.8 +/- 0.1  | 4.60 +/- 0.03            | 479 +/- 14  |
+| 2.0%     | 0.02   | Cubic     | 3.78 +/- 0.17     | 22.2 +/- 0.1  | 4.52 +/- 0.03            | 420 +/- 8   |
+| 2.0%     | 0.02   | BBR       | 45.4 +/- 0.7      | 22.1 +/- 0.1  | 4.54 +/- 0.02            | 5029 +/- 88 |
+
+At 0.01% loss (`p = 0.0001`), the Mathis model (`x = (MSS / RTT) * sqrt(3 / (2p))`) predicts over 50 Mbps, so the 50 Mbps link capacity is the limit rather than packet loss. All three algorithms max out the link at 45.3–46.6 Mbps and build up a small queue (mean RTT rises to 25.9–27.9 ms). The ~3.4 Mbps gap below 50 Mbps comes from Ethernet/IP/TCP header overhead: a 1448 B TCP MSS inside a 1500 B MTU frame caps TCP payload goodput at `(1448 / 1500) * 50 = 48.27 Mbps`, plus framing and ACK overhead.
+
+From 0.1% to 2% loss, Reno drops along the `1 / sqrt(p)` Mathis curve and matches the model closely (6.70 vs. 6.69 Mbps at 1% loss, and 4.58 vs. 4.60 Mbps at 2% loss). Because random drops keep forcing Reno to halve `cwnd` before it can fill the 83-packet buffer, the queue stays mostly empty and mean RTT stays around 20.6–21.8 ms.
+
+CUBIC actually gets lower throughput than Reno from 0.1% to 2% loss (3.78 Mbps vs. 4.58 Mbps at 2%). Even though CUBIC beats Reno when there is no random loss, its window curve flattens out near `W_max` before ramping up steeply. With frequent random drops (every 50 to 1,000 packets), CUBIC keeps getting reset by 30% while stuck in that flat part of its curve, while Reno's steady `+1 MSS / RTT` increase recovers faster between drops.
+
+BBR barely slows down under random loss, holding 45.4 +/- 0.7 Mbps even at 2% loss (~10x Reno and ~12x CUBIC). Because BBR sets its sending rate from measured delivery bandwidth (`BtlBw`) and `RTprop` instead of packet drops, random loss does not cause it to back off. It just retransmits the ~2% dropped packets (5,029 retransmissions at 2% loss) while keeping the pipe full.
+
 ## E6 - Our Own Experiment: Does CUBIC Stay Fair to Reno as the BDP Grows?
 
 ### Hypothesis
@@ -176,7 +246,7 @@ Each trial uses the same two-flow commands as E3/E4 with `-C cubic` on snd0 and 
 | 20 ms | 83 pkts  | 26.7 +/- 2.3 | 21.2 +/- 2.4 | 0.557 +/- 0.049 | 0.980 +/- 0.026 | 50 / 233 |
 | 80 ms | 333 pkts | 28.3 +/- 0.9 | 19.9 +/- 1.0 | 0.587 +/- 0.020 | 0.970 +/- 0.013 | 49 / 599 |
 
-**Results : ** Taking a look at the results, we see that the hypothesis is supported but the overall effect is modest. Specifically, CUBIC's share increases with BDP, from 0.53 at 42 packets to 0.56 at 83 and 0.59 at 333 packets, so a larger BDP gives CUBIC more of the link. However, two parts of the hypothesis were not exactly right:
+**Results:** Taking a look at the results, we see that the hypothesis is supported but the overall effect is modest. Specifically, CUBIC's share increases with BDP, from 0.53 at 42 packets to 0.56 at 83 and 0.59 at 333 packets, so a larger BDP gives CUBIC more of the link. However, two parts of the hypothesis were not exactly right:
 
 1. **CUBIC is already slightly ahead at the smallest BDP (0.53, not 0.50).** The TCP-friendly region makes CUBIC grow *at least* as fast as an estimated Reno flow, but CUBIC still backs off to 0.7 x W_max after a loss instead of 0.5 x. 
 2. **The unfairness grows  slowly.** Even at BDP = 333 packets, Jain's index is 0.97 (the two flows still share the link fairly). At 50 Mbps with RTT 80 ms the window is still only a few hundred packets, and the time between losses is short. CUBIC's growth only clearly beats Reno's when the time between losses is long and the windows are large.
