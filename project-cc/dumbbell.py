@@ -89,12 +89,10 @@ def main():
 
     # TODO 3: Compute RTT_min (seconds), the BDP in packets, and the buffer
     # q = buf x BDP in packets (at least 1). Use snd0's delay (--delay).
-    if a.delay1:
-        delay1 = int(a.delay1.removesuffix("ms"))
-        rtt = (2 * delay1) / 1000
-    else:
-        delay = int(a.delay.removesuffix("ms"))
-        rtt = (2 * delay) / 1000
+    # RTT_min, BDP and B are always based on snd0's delay (--delay), as the
+    # handout requires. --delay1 only lengthens snd1's access link (E3), it
+    # must not resize the bottleneck buffer.
+    rtt = (2 * float(a.delay.removesuffix("ms"))) / 1000
 
     bdp_pkts = (((a.bw * rtt) * 10**6) / 8) / 1500 
     q = max(1, round(a.buf * bdp_pkts))

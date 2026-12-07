@@ -19,6 +19,15 @@ BW = 50.0
 RTT_MIN = 20.0
 SKIP_S = 5.0
 
+E3_DIR = 'e3'
+E3_DELAYS = ['20', '40']   # snd1 one-way delays (ms) used in E3
+E3_DELAY0 = 10.0           # snd0 one-way delay (ms)
+INTERVAL_S = 0.5           # iperf3 reporting interval (-i 0.5)
+JAIN_WINDOW = 10           # ten 0.5 s intervals = 5 s sliding window
+
+E6_DIR = 'e6'
+E6_DELAYS = ['5', '10', '40']  # one-way delays (ms) for both senders in E6
+
 E4_DIR = 'e4'
 E4_BUFFERS = ['0.1', '1', '4']
 
@@ -487,8 +496,244 @@ def plot_e5():
     fig.savefig(os.path.join(E5_DIR, 'e5_throughput_vs_loss.png'), dpi=150)
     plt.show()
 
+"""
+    Per-interval throughput from an iperf3 JSON log.
+    Returns (interval start times in s, throughput in Mbps) for every interval.
+"""
+def parse_iperf_intervals(path):
+    with open(path) as file:
+        data = json.load(file)
+
+    starts = np.array([iv['sum']['start'] for iv in data['intervals']], dtype=float)
+    mbps = np.array([iv['sum']['bits_per_second'] for iv in data['intervals']], dtype=float) / 1e6
+    return starts, mbps
+
+"""
+    Jain's fairness index J = (sum x_i)^2 / (n * sum x_i^2).
+    Works on a single list of throughputs or column-wise on a 2-D array (one row per flow).
+"""
+def jain_index(xs):
+    xs = np.asarray(xs, dtype=float)
+    return xs.sum(axis=0) ** 2 / (xs.shape[0] * (xs ** 2).sum(axis=0))
+
+"""
+    Sliding-window Jain's index for two flows.
+    Each window covers JAIN_WINDOW consecutive 0.5 s iperf3 intervals (5 s total).
+    Returns (window end times in s, J per window).
+"""
+def sliding_jain(path0, path1):
+    _, x0 = parse_iperf_intervals(path0)
+    starts, x1 = parse_iperf_intervals(path1)
+    n = min(len(x0), len(x1))
+    x0, x1, starts = x0[:n], x1[:n], starts[:n]
+
+    times, js = [], []
+    for i in range(JAIN_WINDOW, n + 1):
+        window = np.array([x0[i - JAIN_WINDOW:i].mean(), x1[i - JAIN_WINDOW:i].mean()])
+        times.append(starts[i - 1] + INTERVAL_S)
+        js.append(jain_index(window))
+    return np.array(times), np.array(js)
+
+"""
+    Mean smoothed RTT (ms) of the data socket after the slow-start skip.
+"""
+def mean_rtt(ss_path):
+    time, rtt = parse_ss_rtt(ss_path)
+    return rtt[(time - time[0]) >= SKIP_S].mean()
+
+"""
+    Experiment 3: two flows of the same algorithm with different RTTs.
+    snd0 has RTT_min = 20 ms, snd1 has RTT_min = 2 * delay1.
+    For every (delay1, algorithm) computes, as mean +/- std over 5 trials:
+      throughputs x0, x1, measured mean RTTs, the ratio x0/x1,
+      the simple-model prediction RTT1/RTT0 and the drop-tail prediction (RTT1/RTT0)^2,
+      and Jain's index over the whole steady state.
+    Writes e3_summary.csv and two plots:
+      e3_throughput_ratio.png - measured x0/x1 against both model predictions
+      e3_jain_vs_time.png     - 5 s sliding-window Jain's index over time
+"""
+def plot_e3():
+    algorithms = [('reno', 'Reno', 'tab:blue'),
+                  ('cubic', 'Cubic', 'tab:orange'),
+                  ('bbr', 'BBR', 'tab:green')]
+    rows = []
+    jain_traces = {}  # (delay1, label) -> (times, mean J, std J)
+
+    for delay1 in E3_DELAYS:
+        for algorithm, label, _ in algorithms:
+            snd0_files = sorted(glob.glob(os.path.join(E3_DIR, '**', f'e3_d{delay1}_{algorithm}_t*_snd0.json'), recursive=True))
+            if not snd0_files:
+                continue
+
+            trials, js_all = [], []
+            for snd0_path in snd0_files:
+                snd1_path = snd0_path.replace('_snd0.json', '_snd1.json')
+                x0, retx0 = parse_iperf(snd0_path)
+                x1, retx1 = parse_iperf(snd1_path)
+                rtt0 = mean_rtt(snd0_path.replace('.json', '_ss.txt'))
+                rtt1 = mean_rtt(snd1_path.replace('.json', '_ss.txt'))
+
+                rtt_ratio = rtt1 / rtt0
+                trials.append([x0, x1, rtt0, rtt1, x0 / x1, rtt_ratio, rtt_ratio ** 2,
+                               jain_index([x0, x1]), retx0, retx1])
+
+                times, js = sliding_jain(snd0_path, snd1_path)
+                js_all.append(js)
+
+            # Average J(t) across trials (trim to the shortest trace).
+            n = min(len(j) for j in js_all)
+            js_all = np.vstack([j[:n] for j in js_all])
+            jain_traces[(delay1, label)] = (times[:n], js_all.mean(axis=0), js_all.std(axis=0, ddof=1))
+
+            trials = np.array(trials, dtype=float)
+            mean = trials.mean(axis=0)
+            std = trials.std(axis=0, ddof=1)
+            rows.append({
+                'delay1_ms': delay1, 'algorithm': label, 'n': len(trials),
+                'x0_mbps': mean[0], 'x0_std': std[0],
+                'x1_mbps': mean[1], 'x1_std': std[1],
+                'rtt0_ms': mean[2], 'rtt0_std': std[2],
+                'rtt1_ms': mean[3], 'rtt1_std': std[3],
+                'x_ratio': mean[4], 'x_ratio_std': std[4],
+                'rtt_ratio': mean[5], 'rtt_ratio_std': std[5],
+                'rtt_ratio_sq': mean[6], 'rtt_ratio_sq_std': std[6],
+                'config_rtt_ratio': float(delay1) / E3_DELAY0,
+                'jain': mean[7], 'jain_std': std[7],
+                'retx0': mean[8], 'retx1': mean[9],
+            })
+
+    with open(os.path.join(E3_DIR, 'e3_summary.csv'), 'w', newline='') as file:
+        wr = csv.DictWriter(file, fieldnames=rows[0].keys())
+        wr.writeheader()
+        wr.writerows(rows)
+
+    # Plot 1: measured throughput ratio vs. the two model predictions.
+    labels = [f"{r['algorithm']}\nd1={r['delay1_ms']} ms" for r in rows]
+    pos = np.arange(len(rows))
+    width = 0.27
+    fig, ax = plt.subplots(figsize=(max(8, 2.2 * len(rows)), 5.5))
+    ax.bar(pos - width, [r['x_ratio'] for r in rows], width, yerr=[r['x_ratio_std'] for r in rows],
+           capsize=4, color='tab:red', label='Measured x0 / x1')
+    ax.bar(pos, [r['rtt_ratio'] for r in rows], width, yerr=[r['rtt_ratio_std'] for r in rows],
+           capsize=4, color='tab:gray', label='Simple model: RTT1 / RTT0 (measured RTTs)')
+    ax.bar(pos + width, [r['rtt_ratio_sq'] for r in rows], width, yerr=[r['rtt_ratio_sq_std'] for r in rows],
+           capsize=4, color='black', alpha=0.6, label='Drop-tail model: (RTT1 / RTT0)^2')
+    ax.axhline(1.0, color='k', ls='--', lw=1, label='Equal share (ratio = 1)')
+    ax.set_xticks(pos)
+    ax.set_xticklabels(labels)
+    ax.set_xlabel('Algorithm and snd1 one-way delay (snd0 delay = 10 ms)')
+    ax.set_ylabel('Throughput ratio x0 / x1 (unitless)')
+    ax.set_title('Experiment 3: RTT unfairness, mean +/- std over 5 trials (C = 50 Mbps, buf = 1)')
+    ax.grid(axis='y', alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(os.path.join(E3_DIR, 'e3_throughput_ratio.png'), dpi=150)
+    plt.show()
+
+    # Plot 2: sliding-window Jain's index over time.
+    colors = {label: color for _, label, color in algorithms}
+    styles = ['-', '--', ':', '-.']
+    fig, ax = plt.subplots(figsize=(11, 5.5))
+    for (delay1, label), (times, mean, std) in jain_traces.items():
+        ls = styles[E3_DELAYS.index(delay1) % len(styles)]
+        ax.plot(times, mean, color=colors[label], ls=ls, lw=1.3, label=f'{label}, d1 = {delay1} ms')
+        ax.fill_between(times, mean - std, mean + std, color=colors[label], alpha=0.15)
+    ax.axhline(1.0, color='k', ls='--', lw=1)
+    ax.set_xlabel('Time (s), end of 5 s window')
+    ax.set_ylabel("Jain's fairness index J (unitless)")
+    ax.set_title("Experiment 3: Jain's index over a 5 s sliding window, mean +/- std (shaded) over 5 trials")
+    ax.set_ylim(0.45, 1.02)
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(os.path.join(E3_DIR, 'e3_jain_vs_time.png'), dpi=150)
+    plt.show()
+
+"""
+    Experiment 6 (our own): CUBIC (snd0) vs Reno (snd1) as the BDP grows.
+    For each one-way delay d (RTT_min = 2d) computes throughput, share x_i / (x0 + x1),
+    Jain's index and retransmissions as mean +/- std over 5 trials.
+    Writes e6_summary.csv and e6_cubic_vs_reno.png.
+"""
+def plot_e6():
+    rows = []
+    for delay in E6_DELAYS:
+        snd0_files = sorted(glob.glob(os.path.join(E6_DIR, '**', f'e6_d{delay}_cubic_reno_t*_snd0.json'), recursive=True))
+        if not snd0_files:
+            continue
+
+        trials = []
+        for snd0_path in snd0_files:
+            snd1_path = snd0_path.replace('_snd0.json', '_snd1.json')
+            x_cubic, retx_cubic = parse_iperf(snd0_path)
+            x_reno, retx_reno = parse_iperf(snd1_path)
+            total = x_cubic + x_reno
+            trials.append([x_cubic, x_reno, x_cubic / total, x_reno / total,
+                           jain_index([x_cubic, x_reno]), retx_cubic, retx_reno])
+
+        trials = np.array(trials, dtype=float)
+        mean = trials.mean(axis=0)
+        std = trials.std(axis=0, ddof=1)
+        rtt_min = 2 * float(delay)
+        rows.append({
+            'delay_ms': delay, 'rtt_min_ms': rtt_min,
+            'bdp_pkts': BW * 1e6 * rtt_min / 1000 / 8 / 1500, 'n': len(trials),
+            'cubic_mbps': mean[0], 'cubic_std': std[0],
+            'reno_mbps': mean[1], 'reno_std': std[1],
+            'cubic_share': mean[2], 'cubic_share_std': std[2],
+            'reno_share': mean[3], 'reno_share_std': std[3],
+            'jain': mean[4], 'jain_std': std[4],
+            'cubic_retx': mean[5], 'reno_retx': mean[6],
+        })
+
+    with open(os.path.join(E6_DIR, 'e6_summary.csv'), 'w', newline='') as file:
+        wr = csv.DictWriter(file, fieldnames=rows[0].keys())
+        wr.writeheader()
+        wr.writerows(rows)
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13, 5.5))
+    pos = np.arange(len(rows))
+    width = 0.35
+    ticks = [f"RTT {r['rtt_min_ms']:.0f} ms\nBDP {r['bdp_pkts']:.0f} pkts" for r in rows]
+
+    ax1.bar(pos - width / 2, [r['cubic_share'] for r in rows], width, yerr=[r['cubic_share_std'] for r in rows],
+            color='tab:orange', capsize=4, label='CUBIC (snd0)')
+    ax1.bar(pos + width / 2, [r['reno_share'] for r in rows], width, yerr=[r['reno_share_std'] for r in rows],
+            color='tab:blue', capsize=4, label='Reno (snd1)')
+    ax1.axhline(0.5, color='k', ls='--', lw=1, label='Equal share (0.5)')
+    ax1.set_xticks(pos)
+    ax1.set_xticklabels(ticks)
+    ax1.set_ylim(0, 1.08)
+    ax1.set_xlabel('Path RTT_min and BDP (buf = 1 x BDP)')
+    ax1.set_ylabel('Throughput share x_i / (x0 + x1) (unitless)')
+    ax1.set_title('Throughput share: CUBIC vs Reno')
+    ax1.grid(axis='y', alpha=0.3)
+    ax1.legend()
+
+    ax2.errorbar(pos, [r['jain'] for r in rows], yerr=[r['jain_std'] for r in rows],
+                 fmt='o-', color='tab:purple', ms=8, capsize=4, label="Jain's index")
+    ax2.axhline(1.0, color='k', ls='--', lw=1, label='Ideal fairness (J = 1)')
+    ax2.set_xticks(pos)
+    ax2.set_xticklabels(ticks)
+    ax2.set_ylim(0.45, 1.05)
+    ax2.set_xlabel('Path RTT_min and BDP (buf = 1 x BDP)')
+    ax2.set_ylabel("Jain's fairness index J (unitless)")
+    ax2.set_title('Fairness vs BDP')
+    ax2.grid(alpha=0.3)
+    ax2.legend(loc='lower right')
+
+    fig.suptitle(f'Experiment 6: CUBIC vs Reno as BDP grows, mean +/- std over 5 trials (C = {BW:.0f} Mbps)')
+    fig.tight_layout()
+    fig.savefig(os.path.join(E6_DIR, 'e6_cubic_vs_reno.png'), dpi=150)
+    plt.show()
+
+
 if __name__ == '__main__':
-    plot_e1()
-    plot_e2()
-    plot_e4()
-    plot_e5()
+    # Run every experiment by default, or only the ones named:
+    #   python cc_analysis.py          -> all
+    #   python cc_analysis.py e3 e6    -> just E3 and E6
+    import sys
+    experiments = {'e1': plot_e1, 'e2': plot_e2, 'e3': plot_e3,
+                   'e4': plot_e4, 'e5': plot_e5, 'e6': plot_e6}
+    for name in sys.argv[1:] or experiments:
+        experiments[name]()
